@@ -10,6 +10,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
+
+import aiohttp
 
 from ..config import get_settings
 from ..types.download import MediaFormat
@@ -208,12 +211,15 @@ class TwitterMediaManifest:
 
 @dataclass(frozen=True)
 class InstagramMediaItem:
-    """One photo or video item reported by gallery-dl for an Instagram post."""
+    """One photo or video item reported for an Instagram post."""
 
     source_order: int
     filename: str
     extension: str
     media_kind: str = "photo"
+    # Direct CDN URL populated when metadata comes from yt-dlp instead of
+    # gallery-dl (e.g. public posts without Instagram session cookies).
+    download_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -223,6 +229,7 @@ class InstagramMediaManifest:
     title: str = ""
     photos: Tuple[InstagramMediaItem, ...] = ()
     videos: Tuple[InstagramMediaItem, ...] = ()
+    source: str = "gallery-dl"
 
     @property
     def video_orders(self) -> Tuple[int, ...]:
@@ -629,6 +636,143 @@ class YtDlpDownloader:
             )
         return results
 
+    @staticmethod
+    def _extract_gallery_dl_json_error(payload: str) -> str:
+        """Return the error string from gallery-dl ``--dump-json`` output, if any.
+
+        gallery-dl's ``DataJob`` catches extractor exceptions and still exits 0,
+        recording ``[-1, {"error": ..., "message": ...}]`` in the JSON stream.
+        """
+        try:
+            messages = json.loads(payload)
+        except json.JSONDecodeError:
+            return ""
+        if not isinstance(messages, list):
+            return ""
+        for message in messages:
+            if (
+                isinstance(message, list)
+                and len(message) >= 2
+                and message[0] == -1
+                and isinstance(message[1], dict)
+            ):
+                err = str(message[1].get("error") or "").strip()
+                msg = str(message[1].get("message") or "").strip()
+                if err and msg:
+                    return f"{err}: {msg}"
+                return msg or err or "gallery-dl extraction error"
+        return ""
+
+    @staticmethod
+    def _parse_ytdlp_instagram_manifest(payload: str) -> InstagramMediaManifest:
+        """Read ``yt-dlp --dump-single-json --ignore-no-formats-error`` output for Instagram.
+
+        yt-dlp can fetch public Instagram posts and carousels without Instagram
+        cookies. Video entries carry non-empty ``formats``; photo entries have
+        empty ``formats`` and expose full-resolution image candidates under
+        ``thumbnails`` (or ``thumbnail``).
+        """
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            return InstagramMediaManifest(source="yt-dlp")
+
+        if not isinstance(data, dict):
+            return InstagramMediaManifest(source="yt-dlp")
+
+        raw_entries = (
+            data.get("entries")
+            if data.get("_type") == "playlist" and isinstance(data.get("entries"), list)
+            else [data]
+        )
+
+        title = ""
+        for field_name in ("description", "title"):
+            val = data.get(field_name)
+            if isinstance(val, str) and val.strip():
+                title = val.strip()
+                break
+
+        photos: list[InstagramMediaItem] = []
+        videos: list[InstagramMediaItem] = []
+
+        for order, entry in enumerate(raw_entries, 1):
+            if not isinstance(entry, dict):
+                continue
+
+            if not title:
+                for field_name in ("description", "title"):
+                    val = entry.get(field_name)
+                    if isinstance(val, str) and val.strip():
+                        title = val.strip()
+                        break
+
+            raw_id = str(entry.get("id") or f"item_{order}")
+            safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_id).strip("._") or f"item_{order}"
+
+            formats = [
+                f for f in (entry.get("formats") or [])
+                if isinstance(f, dict) and f.get("url")
+            ]
+            if formats:
+                videos.append(
+                    InstagramMediaItem(
+                        source_order=order,
+                        filename=safe_id,
+                        extension="mp4",
+                        media_kind="video",
+                    )
+                )
+                continue
+
+            best_url = ""
+            thumbnails = entry.get("thumbnails")
+            if isinstance(thumbnails, list):
+                valid_thumbs = [
+                    t for t in thumbnails
+                    if isinstance(t, dict)
+                    and isinstance(t.get("url"), str)
+                    and t["url"].startswith(("http://", "https://"))
+                ]
+                if valid_thumbs:
+                    # Pick highest pixel area; when dimensions are missing,
+                    # preserve yt-dlp's ascending order (last entry is largest).
+                    best_thumb = max(
+                        enumerate(valid_thumbs),
+                        key=lambda pair: (
+                            (pair[1].get("width") or 0) * (pair[1].get("height") or 0),
+                            pair[0],
+                        ),
+                    )[1]
+                    best_url = best_thumb["url"]
+
+            if not best_url:
+                thumb_url = entry.get("thumbnail")
+                if isinstance(thumb_url, str) and thumb_url.startswith(("http://", "https://")):
+                    best_url = thumb_url
+
+            if not best_url:
+                continue
+
+            path_suffix = Path(urlparse(best_url).path).suffix.lower().lstrip(".")
+            ext = path_suffix if path_suffix in _PHOTO_EXTENSIONS else "jpg"
+            photos.append(
+                InstagramMediaItem(
+                    source_order=order,
+                    filename=safe_id,
+                    extension=ext,
+                    media_kind="photo",
+                    download_url=best_url,
+                )
+            )
+
+        return InstagramMediaManifest(
+            title=title,
+            photos=tuple(photos),
+            videos=tuple(videos),
+            source="yt-dlp",
+        )
+
     async def _inspect_instagram_media(
         self, url: str
     ) -> Optional[InstagramMediaManifest]:
@@ -655,10 +799,175 @@ class YtDlpDownloader:
             )
             return None
 
+        json_error = self._extract_gallery_dl_json_error(stdout)
+        if json_error:
+            # DataJob reports extractor failures in stdout while still exiting 0.
+            if self.settings.proxy_url and self._is_proxy_worthy(json_error):
+                logger.info("gallery-dl Instagram inspect blocked — retrying via proxy")
+                success, stdout, stderr = await self._run_gallery_dl(
+                    build_cmd(self.settings.proxy_url)
+                )
+                json_error = (
+                    self._extract_gallery_dl_json_error(stdout)
+                    if success
+                    else (stderr or "gallery-dl failed")
+                )
+            if json_error:
+                logger.warning(
+                    f"gallery-dl Instagram inspect returned error: {json_error[:200]}"
+                )
+                return None
+
         manifest = self._parse_instagram_media_manifest(stdout)
         if not manifest.photos and not manifest.videos:
-            logger.debug("gallery-dl found no Instagram media items")
+            logger.warning("gallery-dl returned no Instagram media items")
+            return None
         return manifest
+
+    async def _inspect_instagram_media_via_ytdlp(
+        self, url: str
+    ) -> Optional[InstagramMediaManifest]:
+        """Inspect a public Instagram post/carousel via yt-dlp without failing on photos."""
+        if not self._is_instagram_single_post_url(url):
+            return None
+
+        async def run_probe(
+            proxy: Optional[str] = None, use_cookies: bool = True
+        ) -> Tuple[bool, str, str]:
+            cmd = [
+                "yt-dlp",
+                "--dump-single-json",
+                "--skip-download",
+                "--ignore-no-formats-error",
+                "--no-warnings",
+                "--no-update",
+                "--socket-timeout", str(_SOCKET_TIMEOUT),
+            ]
+            if proxy:
+                cmd.extend(["--proxy", proxy])
+            if use_cookies:
+                cmd.extend(self._cookie_args())
+            cmd.extend(["--user-agent", self._resolve_user_agent(use_cookies=use_cookies)])
+            cmd.append(url)
+
+            process = None
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(
+                    process.communicate(), timeout=self.settings.download_timeout
+                )
+                return (
+                    process.returncode == 0,
+                    stdout.decode(errors="replace"),
+                    stderr.decode(errors="replace"),
+                )
+            except asyncio.TimeoutError:
+                await self._terminate(process)
+                return False, "", "yt-dlp Instagram probe timed out"
+            except (OSError, asyncio.SubprocessError) as e:
+                await self._terminate(process)
+                return False, "", str(e)
+
+        success, stdout, stderr = await run_probe(use_cookies=True)
+        if not success and self._cookie_args():
+            logger.info("yt-dlp Instagram probe failed with cookies — retrying without cookies")
+            success, stdout, stderr = await run_probe(use_cookies=False)
+
+        if not success and self.settings.proxy_url and self._is_proxy_worthy(stderr):
+            logger.info("yt-dlp Instagram probe blocked — retrying via proxy")
+            success, stdout, stderr = await run_probe(
+                proxy=self.settings.proxy_url, use_cookies=True
+            )
+            if not success and self._cookie_args():
+                success, stdout, stderr = await run_probe(
+                    proxy=self.settings.proxy_url, use_cookies=False
+                )
+
+        if not success:
+            logger.warning(f"Could not inspect Instagram media with yt-dlp: {stderr[:200]}")
+            return None
+
+        manifest = self._parse_ytdlp_instagram_manifest(stdout)
+        if not manifest.photos and not manifest.videos:
+            return None
+        return manifest
+
+    async def _download_direct_photos(
+        self,
+        output_dir: Path,
+        manifest: InstagramMediaManifest,
+    ) -> List[DownloadResult]:
+        """Download Instagram photos directly from CDN URLs extracted by yt-dlp."""
+        if not manifest.photos:
+            return []
+
+        photo_dir = output_dir / "photos"
+        photo_dir.mkdir(parents=True, exist_ok=True)
+
+        headers = {
+            "User-Agent": self._resolve_user_agent(use_cookies=False),
+            "Referer": "https://www.instagram.com/",
+        }
+        content_type_exts = {
+            "image/jpeg": "jpg",
+            "image/jpg": "jpg",
+            "image/png": "png",
+            "image/webp": "webp",
+        }
+        http_proxy = (
+            self.settings.proxy_url
+            if self.settings.proxy_url
+            and self.settings.proxy_url.startswith(("http://", "https://"))
+            else None
+        )
+        timeout = aiohttp.ClientTimeout(total=self.settings.download_timeout, sock_read=_SOCKET_TIMEOUT)
+
+        results: List[DownloadResult] = []
+        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+            for photo in manifest.photos:
+                if not photo.download_url:
+                    continue
+                data: Optional[bytes] = None
+                ext = photo.extension if photo.extension in _PHOTO_EXTENSIONS else "jpg"
+
+                for proxy in (None, http_proxy) if http_proxy else (None,):
+                    try:
+                        async with session.get(photo.download_url, proxy=proxy) as resp:
+                            if resp.status != 200:
+                                logger.warning(
+                                    f"Direct Instagram photo download returned HTTP {resp.status}"
+                                )
+                                continue
+                            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                            if ctype in content_type_exts:
+                                ext = content_type_exts[ctype]
+                            data = await resp.read()
+                            break
+                    except Exception as e:
+                        logger.warning(f"Direct Instagram photo download error: {e}")
+
+                if not data:
+                    continue
+
+                output_path = photo_dir / f"{photo.filename}.{ext}"
+                output_path.write_bytes(data)
+                results.append(
+                    DownloadResult(
+                        success=True,
+                        output_path=output_path,
+                        file_size=len(data),
+                        title=manifest.title or photo.filename,
+                        platform="instagram",
+                        media_kind="photo",
+                        source_order=photo.source_order,
+                    )
+                )
+
+        return sorted(results, key=lambda item: item.source_order or 1_000_000)
 
     async def _download_instagram_photos(
         self,
@@ -956,16 +1265,20 @@ class YtDlpDownloader:
                             platform=platform,
                         )
                     ]
-        elif (
-            platform == "instagram"
-            and self._gallery_dl_available
-            and self._is_instagram_single_post_url(url)
-        ):
-            manifest = await self._inspect_instagram_media(url)
+        elif platform == "instagram" and self._is_instagram_single_post_url(url):
+            if self._gallery_dl_available:
+                manifest = await self._inspect_instagram_media(url)
+            if manifest is None:
+                manifest = await self._inspect_instagram_media_via_ytdlp(url)
             if manifest and manifest.photos:
-                photo_results = await self._download_instagram_photos(
-                    url, output_dir, manifest
-                )
+                if getattr(manifest, "source", "gallery-dl") == "yt-dlp":
+                    photo_results = await self._download_direct_photos(
+                        output_dir, manifest
+                    )
+                else:
+                    photo_results = await self._download_instagram_photos(
+                        url, output_dir, manifest
+                    )
                 # yt-dlp raises "There is no video in this post" on photo-only
                 # Instagram posts/carousels. Return the photos directly when no
                 # videos are present in the manifest.
@@ -1099,6 +1412,7 @@ class YtDlpDownloader:
                 platform == "instagram"
                 and manifest
                 and getattr(manifest, "videos", ())
+                and getattr(manifest, "source", "gallery-dl") == "gallery-dl"
                 and effective_format != MediaFormat.AUDIO
             ):
                 logger.info(

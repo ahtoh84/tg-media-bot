@@ -822,6 +822,180 @@ class TestInstagramMediaDownloads:
             ("video", "instagram", 2, "vid2.mp4"),
         ]
 
+    async def test_inspect_instagram_detects_gallery_dl_datajob_error_payload(
+        self, dl, monkeypatch
+    ):
+        dl._gallery_dl_available = True
+        # gallery-dl --dump-json exits 0 even on auth/redirect errors and writes
+        # a [-1, {"error": ..., "message": ...}] record to stdout.
+        error_payload = json.dumps([
+            [-1, {"error": "AbortExtraction", "message": "HTTP redirect to login page"}]
+        ])
+        monkeypatch.setattr(
+            dl, "_run_gallery_dl", AsyncMock(return_value=(True, error_payload, ""))
+        )
+
+        manifest = await dl._inspect_instagram_media("https://www.instagram.com/p/ABC123/")
+
+        assert manifest is None
+
+    def test_parses_ytdlp_instagram_single_photo_manifest(self, dl):
+        payload = json.dumps({
+            "id": "DgIhGAAoiUM",
+            "title": "Post by alice",
+            "description": "single ig photo",
+            "formats": [],
+            "thumbnails": [
+                {"url": "https://scontent.cdninstagram.com/small.jpg", "width": 320, "height": 320},
+                {"url": "https://scontent.cdninstagram.com/full.jpg", "width": 1080, "height": 1350},
+            ],
+        })
+
+        manifest = dl._parse_ytdlp_instagram_manifest(payload)
+
+        assert manifest.source == "yt-dlp"
+        assert manifest.title == "single ig photo"
+        assert manifest.video_orders == ()
+        assert len(manifest.photos) == 1
+        assert manifest.photos[0].source_order == 1
+        assert manifest.photos[0].download_url == "https://scontent.cdninstagram.com/full.jpg"
+        assert manifest.photos[0].extension == "jpg"
+
+    def test_parses_ytdlp_instagram_mixed_carousel_manifest(self, dl):
+        payload = json.dumps({
+            "_type": "playlist",
+            "title": "Post by alice",
+            "description": "mixed carousel",
+            "entries": [
+                {
+                    "id": "slide1",
+                    "formats": [],
+                    "thumbnails": [
+                        {"url": "https://scontent.cdninstagram.com/1.webp", "width": 1080, "height": 1080},
+                    ],
+                },
+                {
+                    "id": "slide2",
+                    "formats": [{"format_id": "1", "url": "https://scontent.cdninstagram.com/2.mp4"}],
+                    "thumbnails": [
+                        {"url": "https://scontent.cdninstagram.com/2_cover.jpg", "width": 1080, "height": 1920},
+                    ],
+                },
+                {
+                    "id": "slide3",
+                    "formats": [],
+                    "thumbnail": "https://scontent.cdninstagram.com/3.jpg",
+                },
+            ],
+        })
+
+        manifest = dl._parse_ytdlp_instagram_manifest(payload)
+
+        assert manifest.source == "yt-dlp"
+        assert manifest.title == "mixed carousel"
+        assert [(p.source_order, p.download_url, p.extension) for p in manifest.photos] == [
+            (1, "https://scontent.cdninstagram.com/1.webp", "webp"),
+            (3, "https://scontent.cdninstagram.com/3.jpg", "jpg"),
+        ]
+        assert manifest.video_orders == (2,)
+
+    async def test_instagram_falls_back_to_ytdlp_probe_for_mixed_carousel_without_cookies(
+        self, dl, tmp_path, monkeypatch
+    ):
+        first_photo = tmp_path / "photos" / "slide1.jpg"
+        first_photo.parent.mkdir()
+        first_photo.write_bytes(b"p1")
+        manifest = ytdlp_module.InstagramMediaManifest(
+            title="mixed",
+            photos=(
+                ytdlp_module.InstagramMediaItem(
+                    1, "slide1", "jpg", "photo", "https://scontent.cdninstagram.com/1.jpg"
+                ),
+            ),
+            videos=(
+                ytdlp_module.InstagramMediaItem(2, "slide2", "mp4", "video"),
+            ),
+            source="yt-dlp",
+        )
+        direct_photos = [
+            DownloadResult(
+                success=True, output_path=first_photo, file_size=2,
+                title="mixed", platform="instagram", media_kind="photo", source_order=1,
+            )
+        ]
+        captured_cmds = []
+
+        async def fake_video_download(cmd, output_dir, platform, cb=None):
+            captured_cmds.append(cmd)
+            video = output_dir / "2-mixed [slide2].mp4"
+            video.write_bytes(b"video")
+            return DownloadResult(success=True, output_path=video, platform=platform)
+
+        dl._gallery_dl_available = True
+        monkeypatch.setattr(dl, "_inspect_instagram_media", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            dl, "_inspect_instagram_media_via_ytdlp", AsyncMock(return_value=manifest)
+        )
+        monkeypatch.setattr(
+            dl, "_download_direct_photos", AsyncMock(return_value=direct_photos)
+        )
+        monkeypatch.setattr(dl, "_run_download", fake_video_download)
+
+        results = await dl.download_many(
+            "https://www.instagram.com/p/Dfrxn6AginC/", tmp_path, MediaFormat.VIDEO
+        )
+
+        assert len(captured_cmds) == 1
+        assert "--playlist-items" in captured_cmds[0]
+        assert captured_cmds[0][captured_cmds[0].index("--playlist-items") + 1] == "2"
+        assert [(r.media_kind, r.source_order) for r in results] == [
+            ("photo", 1),
+            ("video", 2),
+        ]
+
+    async def test_instagram_falls_back_to_ytdlp_probe_for_photo_only_carousel(
+        self, dl, tmp_path, monkeypatch
+    ):
+        photo_path = tmp_path / "photos" / "DgIhGAAoiUM.jpg"
+        photo_path.parent.mkdir()
+        photo_path.write_bytes(b"img")
+        manifest = ytdlp_module.InstagramMediaManifest(
+            title="photos",
+            photos=(
+                ytdlp_module.InstagramMediaItem(
+                    1, "DgIhGAAoiUM", "jpg", "photo", "https://scontent.cdninstagram.com/1.jpg"
+                ),
+            ),
+            videos=(),
+            source="yt-dlp",
+        )
+        direct_photos = [
+            DownloadResult(
+                success=True, output_path=photo_path, file_size=3,
+                title="photos", platform="instagram", media_kind="photo", source_order=1,
+            )
+        ]
+        run_download = AsyncMock(
+            return_value=DownloadResult(success=False, error="No video formats found!")
+        )
+        dl._gallery_dl_available = False
+        monkeypatch.setattr(
+            dl, "_inspect_instagram_media_via_ytdlp", AsyncMock(return_value=manifest)
+        )
+        monkeypatch.setattr(
+            dl, "_download_direct_photos", AsyncMock(return_value=direct_photos)
+        )
+        monkeypatch.setattr(dl, "_run_download", run_download)
+
+        results = await dl.download_many(
+            "https://www.instagram.com/p/DgIhbbYiETf/", tmp_path, MediaFormat.VIDEO
+        )
+
+        run_download.assert_not_awaited()
+        assert [(r.media_kind, r.output_path, r.source_order) for r in results] == [
+            ("photo", photo_path, 1),
+        ]
+
 
 class TestFormatsList:
     def test_empty(self, dl):
