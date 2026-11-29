@@ -1,5 +1,6 @@
-# Core bot framework
-aiogram>=3.4.0,<4.0
+# Core bot framework (3.34.0+ requires BotFullInfo fields on getMe that older
+# local telegram-bot-api server images do not return yet)
+aiogram>=3.4.0,<3.34.0
 
 # Async support
 aiohttp>=3.9.0
