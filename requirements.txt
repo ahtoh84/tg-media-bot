@@ -13,7 +13,7 @@ structlog>=24.0.0
 # yt-dlp (system install, but include for API reference)
 # yt-dlp>=2024.0.0
 
-# X static-photo extraction (used alongside yt-dlp's video extractor)
+# X/Twitter and Instagram static-photo extraction (used alongside yt-dlp)
 gallery-dl>=1.32.0
 
 # ffmpeg (system install required)

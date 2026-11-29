@@ -9,7 +9,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from ..config import get_settings
 from ..types.download import MediaFormat
@@ -85,8 +85,23 @@ _POSTPROCESS_MARKERS = (
     "Merging formats", "Converting",
 )
 
-_TWITTER_PHOTO_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
+_PHOTO_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
+_TWITTER_PHOTO_EXTENSIONS = _PHOTO_EXTENSIONS
 _TWITTER_VIDEO_KINDS = {"video", "animated_gif"}
+_VIDEO_EXTENSIONS = {"mp4", "mkv", "webm", "mov", "m4v"}
+
+# Match a specific Instagram post, reel, TV video, share link, or single story
+# (excluding user profiles, tag pages, and full story/highlight trays so we
+# never scrape an entire account).
+_INSTAGRAM_SINGLE_POST_RE = re.compile(
+    r"https?://(?:[\w-]+\.)?(?:instagram\.com|instagr\.am)"
+    r"/(?:"
+    r"share(?:/(?:p|tv|reels?))?/[^/?#]+"
+    r"|(?:[^/?#]+/)?(?:p|tv|reels?(?!/audio(?:/|$)))/[^/?#]+"
+    r"|stories/(?!highlights/)[^/?#]+/\d+"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def parse_progress_line(line: str) -> Optional[dict]:
@@ -119,6 +134,12 @@ _ERROR_HINTS = (
     ("private video", "🔒 This video is private."),
     ("members-only", "🔒 Members-only content — needs a subscribed account's cookies."),
     ("login required", "🔑 Login required — set a COOKIES_FILE from a logged-in account."),
+    ("you need to log in", "🔑 Login required — set a COOKIES_FILE from a logged-in account."),
+    ("redirect to login", "🔑 Login required — set a COOKIES_FILE from a logged-in account."),
+    ("redirect to challenge", "🤖 This site wants a logged-in session — set a COOKIES_FILE."),
+    ("exceeded the rate-limit", "🔑 Rate-limited for anonymous access — set a COOKIES_FILE from a logged-in account."),
+    ("empty media response", "🔑 Instagram returned no media — this post may require a COOKIES_FILE from a logged-in account."),
+    ("there is no video in this post", "🖼️ This post contains no video — install gallery-dl (and set COOKIES_FILE if needed) for image posts."),
     ("only available for registered", "🔑 Registered users only — set a COOKIES_FILE."),
     ("requested format is not available", "🎚️ That quality isn't available — try another via /formats."),
     ("video unavailable", "🚫 The video is unavailable (removed or not public)."),
@@ -185,6 +206,29 @@ class TwitterMediaManifest:
     video_orders: Tuple[int, ...] = ()
 
 
+@dataclass(frozen=True)
+class InstagramMediaItem:
+    """One photo or video item reported by gallery-dl for an Instagram post."""
+
+    source_order: int
+    filename: str
+    extension: str
+    media_kind: str = "photo"
+
+
+@dataclass(frozen=True)
+class InstagramMediaManifest:
+    """Media ordering and file names for one Instagram post, reel, or story."""
+
+    title: str = ""
+    photos: Tuple[InstagramMediaItem, ...] = ()
+    videos: Tuple[InstagramMediaItem, ...] = ()
+
+    @property
+    def video_orders(self) -> Tuple[int, ...]:
+        return tuple(video.source_order for video in self.videos)
+
+
 class YtDlpDownloader:
     """
     yt-dlp-based downloader for media from various platforms.
@@ -203,7 +247,7 @@ class YtDlpDownloader:
         "vimeo": r"vimeo\.com",
         "tiktok": r"tiktok\.com",
         "twitter": r"(?:twitter\.com|x\.com)",
-        "instagram": r"instagram\.com",
+        "instagram": r"(?:instagram\.com|instagr\.am)",
         "reddit": r"reddit\.com",
         "twitch": r"twitch\.tv",
     }
@@ -274,6 +318,11 @@ class YtDlpDownloader:
             if re.search(pattern, url, re.IGNORECASE):
                 return platform
         return "unknown"
+
+    @staticmethod
+    def _is_instagram_single_post_url(url: str) -> bool:
+        """True if URL targets a single Instagram post, reel, TV video, share link, or story."""
+        return bool(_INSTAGRAM_SINGLE_POST_RE.search(url or ""))
 
     def validate_url(self, url: str) -> bool:
         """Validate if URL is a supported media URL."""
@@ -352,8 +401,106 @@ class YtDlpDownloader:
             video_orders=tuple(sorted(video_orders)),
         )
 
-    def _gallery_base_command(self) -> List[str]:
-        """Build gallery-dl options shared by X inspection and downloading."""
+    @staticmethod
+    def _parse_instagram_media_manifest(payload: str) -> InstagramMediaManifest:
+        """Read gallery-dl's JSON message stream for an Instagram post/carousel/story.
+
+        gallery-dl emits each item in carousel order via ``num`` (or omits
+        ``num`` for single-item GraphQL posts). Video items carry a truthy
+        ``video_url`` (or video extension), while static photos carry an image
+        ``extension`` and no ``video_url``.
+        """
+        try:
+            messages = json.loads(payload)
+        except json.JSONDecodeError:
+            return InstagramMediaManifest()
+
+        if not isinstance(messages, list):
+            return InstagramMediaManifest()
+
+        title = ""
+        photos: list[InstagramMediaItem] = []
+        videos: list[InstagramMediaItem] = []
+        fallback_order = 1
+
+        for message in messages:
+            if not isinstance(message, list) or not message:
+                continue
+
+            message_type = message[0]
+            if message_type == 2 and len(message) > 1 and isinstance(message[1], dict):
+                desc = message[1].get("description")
+                if isinstance(desc, str) and desc.strip():
+                    title = desc.strip()
+                continue
+
+            if message_type != 3 or len(message) < 3 or not isinstance(message[2], dict):
+                continue
+
+            metadata = message[2]
+            if not title:
+                desc = metadata.get("description")
+                if isinstance(desc, str) and desc.strip():
+                    title = desc.strip()
+
+            # Skip standalone audio sticker/music tracks if present.
+            if metadata.get("audio_url"):
+                continue
+
+            raw_order = metadata.get("num")
+            if isinstance(raw_order, int) and not isinstance(raw_order, bool) and raw_order >= 1:
+                order = raw_order
+            else:
+                order = fallback_order
+            fallback_order = max(fallback_order, order) + 1
+
+            raw_ext = metadata.get("extension")
+            extension = raw_ext.lower().lstrip(".") if isinstance(raw_ext, str) else ""
+            raw_name = metadata.get("filename")
+            safe_name = (
+                raw_name
+                if isinstance(raw_name, str) and raw_name and Path(raw_name).name == raw_name
+                else ""
+            )
+
+            is_video = (
+                bool(metadata.get("video_url"))
+                or extension in _VIDEO_EXTENSIONS
+                or metadata.get("type") == "video"
+            )
+            if is_video:
+                videos.append(
+                    InstagramMediaItem(
+                        source_order=order,
+                        filename=safe_name,
+                        extension=extension or "mp4",
+                        media_kind="video",
+                    )
+                )
+                continue
+
+            if not safe_name or extension not in _PHOTO_EXTENSIONS:
+                continue
+
+            photos.append(
+                InstagramMediaItem(
+                    source_order=order,
+                    filename=safe_name,
+                    extension=extension,
+                    media_kind="photo",
+                )
+            )
+
+        return InstagramMediaManifest(
+            title=title,
+            photos=tuple(sorted(photos, key=lambda item: item.source_order)),
+            videos=tuple(sorted(videos, key=lambda item: item.source_order)),
+        )
+
+    def _gallery_base_command(
+        self, proxy: Optional[str] = None, use_cookies: bool = True
+    ) -> List[str]:
+        """Build gallery-dl options shared by inspection and downloading."""
         cmd = [
             "gallery-dl",
             "--config-ignore",
@@ -364,9 +511,28 @@ class YtDlpDownloader:
             # The user intentionally manages that file outside the image.
             "-o", "extractor.cookies-update=false",
         ]
-        cmd.extend(self._gallery_cookie_args())
-        cmd.extend(["--user-agent", self._resolve_user_agent(use_cookies=True)])
+        if proxy:
+            cmd.extend(["--proxy", proxy])
+        if use_cookies:
+            cmd.extend(self._gallery_cookie_args())
+        cmd.extend(["--user-agent", self._resolve_user_agent(use_cookies=use_cookies)])
         return cmd
+
+    async def _run_gallery_dl_with_proxy(
+        self, build_cmd: Callable[[Optional[str]], List[str]]
+    ) -> Tuple[bool, str, str]:
+        """Run gallery-dl, retrying once via PROXY_URL on connectivity/geo blocks."""
+        success, stdout, stderr = await self._run_gallery_dl(build_cmd(None))
+        if (
+            not success
+            and self.settings.proxy_url
+            and self._is_proxy_worthy(stderr)
+        ):
+            logger.info("gallery-dl blocked or unreachable — retrying via proxy")
+            success, stdout, stderr = await self._run_gallery_dl(
+                build_cmd(self.settings.proxy_url)
+            )
+        return success, stdout, stderr
 
     async def _run_gallery_dl(self, cmd: List[str]) -> Tuple[bool, str, str]:
         """Run gallery-dl under the normal download timeout."""
@@ -462,6 +628,170 @@ class YtDlpDownloader:
                 )
             )
         return results
+
+    async def _inspect_instagram_media(
+        self, url: str
+    ) -> Optional[InstagramMediaManifest]:
+        """Return Instagram media ordering from gallery-dl, or None on safe fallback."""
+        if not self._gallery_dl_available or not self._is_instagram_single_post_url(url):
+            return None
+
+        def build_cmd(proxy: Optional[str]) -> List[str]:
+            cmd = self._gallery_base_command(proxy=proxy)
+            cmd.extend([
+                "--dump-json",
+                "--no-download",
+                "-o", "extractor.instagram.videos=merged",
+                "-o", "extractor.instagram.previews=false",
+                "-o", "extractor.instagram.audio=false",
+                url,
+            ])
+            return cmd
+
+        success, stdout, stderr = await self._run_gallery_dl_with_proxy(build_cmd)
+        if not success:
+            logger.warning(
+                f"Could not inspect Instagram media with gallery-dl: {stderr[:200]}"
+            )
+            return None
+
+        manifest = self._parse_instagram_media_manifest(stdout)
+        if not manifest.photos and not manifest.videos:
+            logger.debug("gallery-dl found no Instagram media items")
+        return manifest
+
+    async def _download_instagram_photos(
+        self,
+        url: str,
+        output_dir: Path,
+        manifest: InstagramMediaManifest,
+    ) -> List[DownloadResult]:
+        """Download only static Instagram photos described by a media manifest."""
+        if not manifest.photos:
+            return []
+
+        photo_dir = output_dir / "photos"
+        photo_dir.mkdir(parents=True, exist_ok=True)
+
+        def build_cmd(proxy: Optional[str]) -> List[str]:
+            cmd = self._gallery_base_command(proxy=proxy)
+            cmd.extend([
+                "--directory", str(photo_dir),
+                "--filename", "{filename}.{extension}",
+                "-o", "extractor.instagram.videos=false",
+                "-o", "extractor.instagram.previews=false",
+                "-o", "extractor.instagram.audio=false",
+                url,
+            ])
+            return cmd
+
+        success, _, stderr = await self._run_gallery_dl_with_proxy(build_cmd)
+        if not success:
+            logger.warning(
+                f"Could not download Instagram photos with gallery-dl: {stderr[:200]}"
+            )
+            return []
+
+        results: List[DownloadResult] = []
+        for photo in manifest.photos:
+            output_path = photo_dir / f"{photo.filename}.{photo.extension}"
+            if not output_path.is_file():
+                logger.warning(
+                    f"Expected Instagram photo was not downloaded: {output_path.name}"
+                )
+                continue
+            results.append(
+                DownloadResult(
+                    success=True,
+                    output_path=output_path,
+                    file_size=output_path.stat().st_size,
+                    title=manifest.title or photo.filename,
+                    platform="instagram",
+                    media_kind="photo",
+                    source_order=photo.source_order,
+                )
+            )
+        return results
+
+    async def _download_instagram_videos(
+        self,
+        url: str,
+        output_dir: Path,
+        manifest: InstagramMediaManifest,
+    ) -> List[DownloadResult]:
+        """Fallback: download Instagram videos directly via gallery-dl when yt-dlp fails.
+
+        Covers cases like ``/share/reel/...`` links or carousels where yt-dlp
+        fails to extract video formats even though gallery-dl resolved them.
+        """
+        if not manifest.videos:
+            return []
+
+        video_dir = output_dir / "videos"
+        video_dir.mkdir(parents=True, exist_ok=True)
+
+        def build_cmd(proxy: Optional[str]) -> List[str]:
+            cmd = self._gallery_base_command(proxy=proxy)
+            cmd.extend([
+                "--directory", str(video_dir),
+                "--filename", "{filename}.{extension}",
+                "--filter", "video_url",
+                "-o", "extractor.instagram.videos=merged",
+                "-o", "extractor.instagram.previews=false",
+                "-o", "extractor.instagram.audio=false",
+                url,
+            ])
+            return cmd
+
+        success, _, stderr = await self._run_gallery_dl_with_proxy(build_cmd)
+        if not success:
+            logger.warning(
+                f"Could not download Instagram videos with gallery-dl: {stderr[:200]}"
+            )
+            return []
+
+        results: List[DownloadResult] = []
+        matched_paths: set[Path] = set()
+        unmatched_videos: list[InstagramMediaItem] = []
+
+        for video in manifest.videos:
+            if video.filename and video.extension:
+                output_path = video_dir / f"{video.filename}.{video.extension}"
+                if output_path.is_file():
+                    matched_paths.add(output_path)
+                    results.append(
+                        DownloadResult(
+                            success=True,
+                            output_path=output_path,
+                            file_size=output_path.stat().st_size,
+                            title=manifest.title or video.filename,
+                            platform="instagram",
+                            media_kind="video",
+                            source_order=video.source_order,
+                        )
+                    )
+                    continue
+            unmatched_videos.append(video)
+
+        if unmatched_videos:
+            leftover_files = [
+                f for f in self._find_downloaded_files(video_dir)
+                if f not in matched_paths
+            ]
+            for video, output_path in zip(unmatched_videos, leftover_files):
+                results.append(
+                    DownloadResult(
+                        success=True,
+                        output_path=output_path,
+                        file_size=output_path.stat().st_size,
+                        title=manifest.title or output_path.stem,
+                        platform="instagram",
+                        media_kind="video",
+                        source_order=video.source_order,
+                    )
+                )
+
+        return sorted(results, key=lambda item: item.source_order or 1_000_000)
 
     async def get_info(self, url: str) -> Optional[dict]:
         """
@@ -605,7 +935,7 @@ class YtDlpDownloader:
         logger.info(f"Starting download", platform=platform, url=url[:80])
         existing_files = set(self._find_downloaded_files(output_dir))
 
-        manifest: Optional[TwitterMediaManifest] = None
+        manifest: Optional[TwitterMediaManifest | InstagramMediaManifest] = None
         photo_results: List[DownloadResult] = []
         if platform == "twitter" and self._gallery_dl_available:
             manifest = await self._inspect_twitter_media(url)
@@ -626,9 +956,53 @@ class YtDlpDownloader:
                             platform=platform,
                         )
                     ]
+        elif (
+            platform == "instagram"
+            and self._gallery_dl_available
+            and self._is_instagram_single_post_url(url)
+        ):
+            manifest = await self._inspect_instagram_media(url)
+            if manifest and manifest.photos:
+                photo_results = await self._download_instagram_photos(
+                    url, output_dir, manifest
+                )
+                # yt-dlp raises "There is no video in this post" on photo-only
+                # Instagram posts/carousels. Return the photos directly when no
+                # videos are present in the manifest.
+                if not manifest.video_orders:
+                    if photo_results:
+                        return photo_results
+                    return [
+                        DownloadResult(
+                            success=False,
+                            error="Could not download images from this Instagram post",
+                            platform=platform,
+                        )
+                    ]
+
+        # For mixed Instagram carousels (photos + videos), yt-dlp includes
+        # photo slides in its playlist with empty formats and errors out on
+        # them. Restrict yt-dlp to the known 1-based video indices so it
+        # downloads only the video slides cleanly.
+        playlist_items: Optional[Tuple[int, ...]] = (
+            manifest.video_orders
+            if (
+                platform == "instagram"
+                and manifest
+                and manifest.photos
+                and manifest.video_orders
+            )
+            else None
+        )
 
         # Build and run.
-        cmd = self._build_command(url, output_dir, effective_format, max_height=max_height)
+        cmd = self._build_command(
+            url,
+            output_dir,
+            effective_format,
+            max_height=max_height,
+            playlist_items=playlist_items,
+        )
         result = await self._run_download(cmd, output_dir, platform, progress_callback)
 
         # Fallback: cookies can break extraction on some sites (e.g. a flagged
@@ -648,7 +1022,12 @@ class YtDlpDownloader:
                 "Format error with cookies — retrying without cookies", platform=platform
             )
             cmd = self._build_command(
-                url, output_dir, effective_format, max_height=max_height, use_cookies=False
+                url,
+                output_dir,
+                effective_format,
+                max_height=max_height,
+                use_cookies=False,
+                playlist_items=playlist_items,
             )
             result = await self._run_download(cmd, output_dir, platform, progress_callback)
 
@@ -681,8 +1060,12 @@ class YtDlpDownloader:
                 platform=platform,
             )
             cmd = self._build_command(
-                url, output_dir, effective_format, proxy=self.settings.proxy_url,
+                url,
+                output_dir,
+                effective_format,
+                proxy=self.settings.proxy_url,
                 max_height=max_height,
+                playlist_items=playlist_items,
             )
             result = await self._run_download(cmd, output_dir, platform, progress_callback)
 
@@ -701,12 +1084,36 @@ class YtDlpDownloader:
                     platform=platform,
                 )
                 cmd = self._build_command(
-                    url, output_dir, effective_format, proxy=self.settings.proxy_url,
-                    max_height=max_height, use_cookies=False,
+                    url,
+                    output_dir,
+                    effective_format,
+                    proxy=self.settings.proxy_url,
+                    max_height=max_height,
+                    use_cookies=False,
+                    playlist_items=playlist_items,
                 )
                 result = await self._run_download(cmd, output_dir, platform, progress_callback)
 
         if not result.success:
+            if (
+                platform == "instagram"
+                and manifest
+                and getattr(manifest, "videos", ())
+                and effective_format != MediaFormat.AUDIO
+            ):
+                logger.info(
+                    "yt-dlp failed on Instagram video(s) — falling back to gallery-dl",
+                    platform=platform,
+                )
+                fallback_videos = await self._download_instagram_videos(
+                    url, output_dir, manifest
+                )
+                if fallback_videos:
+                    all_results = [*photo_results, *fallback_videos]
+                    return sorted(
+                        all_results,
+                        key=lambda media: media.source_order or 1_000_000,
+                    )
             if photo_results:
                 return sorted(
                     photo_results,
@@ -971,6 +1378,7 @@ class YtDlpDownloader:
         proxy: Optional[str] = None,
         max_height: Optional[int] = None,
         use_cookies: bool = True,
+        playlist_items: Optional[Sequence[int]] = None,
     ) -> List[str]:
         """Build yt-dlp command with appropriate options."""
         # --restrict-filenames: ASCII-only, no spaces/special chars in the
@@ -979,12 +1387,21 @@ class YtDlpDownloader:
         # "Error opening output files: Invalid argument" during the
         # --recode-video/--movflags postprocessing step.
         platform = self.detect_platform(url)
+        allow_multi_entry = platform == "twitter" or (
+            platform == "instagram" and self._is_instagram_single_post_url(url)
+        )
         cmd = ["yt-dlp", "--restrict-filenames"]
-        # X represents a multi-video post as a playlist. Keep the historical
-        # single-entry behavior for every other site, but let X return all
-        # entries so the caller can upload the complete post.
-        if platform != "twitter":
+        # X posts and Instagram carousels represent multi-video posts as a
+        # playlist. Keep the historical single-entry behavior for every other
+        # site (and for Instagram profile/tag URLs), but let single posts
+        # return all video entries so the caller can upload the complete post.
+        if not allow_multi_entry:
             cmd.append("--no-playlist")
+        elif playlist_items:
+            cmd.extend([
+                "--playlist-items",
+                ",".join(str(item) for item in playlist_items),
+            ])
 
         # Route through a proxy (used only for the geo-restriction fallback retry)
         if proxy:
@@ -999,7 +1416,7 @@ class YtDlpDownloader:
         cmd.extend(["--user-agent", self._resolve_user_agent(use_cookies)])
 
         # Output template
-        if platform == "twitter":
+        if allow_multi_entry:
             # Include both the entry index and media id. A title-only template
             # can collide when several videos share the same post title.
             output_template = str(
@@ -1041,7 +1458,7 @@ class YtDlpDownloader:
                 "--postprocessor-args", "VideoConvertor:-movflags +faststart",
             ])
 
-        if platform == "twitter" and "--write-info-json" not in cmd:
+        if allow_multi_entry and "--write-info-json" not in cmd:
             # Per-entry sidecars let the uploader retain the individual title
             # and duration when a post contains several videos.
             cmd.append("--write-info-json")

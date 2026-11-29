@@ -26,6 +26,10 @@ class TestFriendlyError:
         ("ERROR: Unsupported URL: https://x", "supported media URL"),
         ("ERROR: HTTP Error 404: Not Found", "404"),
         ("ERROR: blocked it in your country", "Region-restricted"),
+        ("ERROR: [Instagram] x: You need to log in to access this content", "login required"),
+        ("HTTP redirect to login page", "login required"),
+        ("ERROR: [Instagram] x: Instagram sent an empty media response", "cookies_file"),
+        ("ERROR: [Instagram] x: There is no video in this post", "gallery-dl"),
     ])
     def test_maps_known_errors(self, raw, needle):
         assert needle.lower() in friendly_error(raw).lower()
@@ -59,6 +63,8 @@ class TestDetectPlatform:
         ("https://x.com/a/status/1", "twitter"),
         ("https://twitter.com/a/status/1", "twitter"),
         ("https://instagram.com/p/x", "instagram"),
+        ("https://www.instagram.com/reel/abc/", "instagram"),
+        ("https://instagr.am/p/x", "instagram"),
         ("https://reddit.com/r/x", "reddit"),
         ("https://twitch.tv/x", "twitch"),
         ("https://example.com/x", "unknown"),
@@ -93,6 +99,45 @@ class TestBuildCommand:
             "https://youtube.com/watch?v=123", tmp_path, MediaFormat.VIDEO
         )
         assert "--no-playlist" in cmd
+
+    @pytest.mark.parametrize("url", [
+        "https://www.instagram.com/p/ABC123/",
+        "https://instagram.com/alice/p/ABC123/",
+        "https://www.instagram.com/reel/ABC123/",
+        "https://www.instagram.com/reels/ABC123/",
+        "https://www.instagram.com/tv/ABC123/",
+        "https://www.instagram.com/share/reel/ABC123/",
+        "https://www.instagram.com/stories/alice/331122334455/",
+        "https://instagr.am/p/ABC123/",
+    ])
+    def test_instagram_post_urls_allow_multiple_playlist_entries(self, dl, tmp_path, url):
+        cmd = dl._build_command(url, tmp_path, MediaFormat.VIDEO)
+        assert "--no-playlist" not in cmd
+        output_template = cmd[cmd.index("-o") + 1]
+        assert "%(id)s" in output_template
+        assert "--write-info-json" in cmd
+
+    @pytest.mark.parametrize("url", [
+        "https://www.instagram.com/natgeo/",
+        "https://www.instagram.com/natgeo/reels/",
+        "https://www.instagram.com/explore/tags/cats/",
+        "https://www.instagram.com/stories/natgeo/",
+        "https://www.instagram.com/stories/highlights/123456/",
+        "https://www.instagram.com/reels/audio/123456/",
+    ])
+    def test_instagram_non_post_urls_keep_no_playlist(self, dl, tmp_path, url):
+        cmd = dl._build_command(url, tmp_path, MediaFormat.VIDEO)
+        assert "--no-playlist" in cmd
+
+    def test_instagram_playlist_items_flag_added_when_specified(self, dl, tmp_path):
+        cmd = dl._build_command(
+            "https://www.instagram.com/p/ABC123/",
+            tmp_path,
+            MediaFormat.VIDEO,
+            playlist_items=(2, 4),
+        )
+        assert "--playlist-items" in cmd
+        assert cmd[cmd.index("--playlist-items") + 1] == "2,4"
 
     def test_audio_embeds_thumbnail_and_metadata(self, dl, tmp_path):
         cmd = dl._build_command("https://x", tmp_path, MediaFormat.AUDIO)
@@ -437,6 +482,345 @@ class TestTwitterPhotoDownloads:
 
         assert [result.media_kind for result in results] == ["photo", "video", "photo"]
         assert [result.source_order for result in results] == [1, 2, 3]
+
+
+class TestInstagramMediaDownloads:
+    def test_parses_instagram_mixed_carousel_manifest(self, dl):
+        payload = json.dumps([
+            [2, {"description": "weekend trip", "post_shortcode": "ABC123"}],
+            [3, "https://scontent.cdninstagram.com/one.jpg", {
+                "num": 1,
+                "filename": "one",
+                "extension": "jpg",
+                "display_url": "https://scontent.cdninstagram.com/one.jpg",
+                "video_url": None,
+            }],
+            [3, "https://scontent.cdninstagram.com/two.mp4", {
+                "num": 2,
+                "filename": "two",
+                "extension": "mp4",
+                "display_url": "https://scontent.cdninstagram.com/two_cover.jpg",
+                "video_url": "https://scontent.cdninstagram.com/two.mp4",
+            }],
+            [3, "https://scontent.cdninstagram.com/music.m4a", {
+                "num": 2,
+                "filename": "music",
+                "extension": "m4a",
+                "audio_url": "https://scontent.cdninstagram.com/music.m4a",
+            }],
+            [3, "https://scontent.cdninstagram.com/three.webp", {
+                "num": 3,
+                "filename": "three",
+                "extension": "webp",
+                "display_url": "https://scontent.cdninstagram.com/three.webp",
+                "video_url": None,
+            }],
+        ])
+
+        manifest = dl._parse_instagram_media_manifest(payload)
+
+        assert manifest.title == "weekend trip"
+        assert [(p.source_order, p.filename, p.extension) for p in manifest.photos] == [
+            (1, "one", "jpg"),
+            (3, "three", "webp"),
+        ]
+        assert [(v.source_order, v.filename, v.extension) for v in manifest.videos] == [
+            (2, "two", "mp4"),
+        ]
+        assert manifest.video_orders == (2,)
+
+    def test_parses_instagram_graphql_single_photo_without_num(self, dl):
+        payload = json.dumps([
+            [2, {"description": "single photo"}],
+            [3, "https://scontent.cdninstagram.com/solo.jpg", {
+                "filename": "solo",
+                "extension": "jpg",
+                "display_url": "https://scontent.cdninstagram.com/solo.jpg",
+                "video_url": None,
+            }],
+        ])
+
+        manifest = dl._parse_instagram_media_manifest(payload)
+
+        assert manifest.title == "single photo"
+        assert [(p.source_order, p.filename, p.extension) for p in manifest.photos] == [
+            (1, "solo", "jpg"),
+        ]
+        assert manifest.video_orders == ()
+
+    async def test_photo_only_instagram_post_succeeds_without_ytdlp(
+        self, dl, tmp_path, monkeypatch
+    ):
+        photo_one = tmp_path / "photos" / "one.jpg"
+        photo_two = tmp_path / "photos" / "two.jpg"
+        photo_one.parent.mkdir()
+        photo_one.write_bytes(b"photo1")
+        photo_two.write_bytes(b"photo2")
+        manifest = ytdlp_module.InstagramMediaManifest(
+            title="gallery",
+            photos=(
+                ytdlp_module.InstagramMediaItem(1, "one", "jpg", "photo"),
+                ytdlp_module.InstagramMediaItem(2, "two", "jpg", "photo"),
+            ),
+            videos=(),
+        )
+        photo_results = [
+            DownloadResult(
+                success=True, output_path=photo_one, file_size=6,
+                title="gallery", platform="instagram", media_kind="photo", source_order=1,
+            ),
+            DownloadResult(
+                success=True, output_path=photo_two, file_size=6,
+                title="gallery", platform="instagram", media_kind="photo", source_order=2,
+            ),
+        ]
+        run_download = AsyncMock(
+            return_value=DownloadResult(success=False, error="There is no video in this post")
+        )
+        dl._gallery_dl_available = True
+        monkeypatch.setattr(dl, "_inspect_instagram_media", AsyncMock(return_value=manifest))
+        monkeypatch.setattr(dl, "_download_instagram_photos", AsyncMock(return_value=photo_results))
+        monkeypatch.setattr(dl, "_run_download", run_download)
+
+        results = await dl.download_many(
+            "https://www.instagram.com/p/ABC123/", tmp_path, MediaFormat.VIDEO
+        )
+
+        run_download.assert_not_awaited()
+        assert [(r.media_kind, r.output_path, r.source_order) for r in results] == [
+            ("photo", photo_one, 1),
+            ("photo", photo_two, 2),
+        ]
+
+    async def test_mixed_instagram_carousel_selects_video_items_and_preserves_order(
+        self, dl, tmp_path, monkeypatch
+    ):
+        first_photo = tmp_path / "photos" / "one.jpg"
+        last_photo = tmp_path / "photos" / "three.jpg"
+        first_photo.parent.mkdir()
+        first_photo.write_bytes(b"p1")
+        last_photo.write_bytes(b"p3")
+        manifest = ytdlp_module.InstagramMediaManifest(
+            title="mixed",
+            photos=(
+                ytdlp_module.InstagramMediaItem(1, "one", "jpg", "photo"),
+                ytdlp_module.InstagramMediaItem(3, "three", "jpg", "photo"),
+            ),
+            videos=(
+                ytdlp_module.InstagramMediaItem(2, "two", "mp4", "video"),
+            ),
+        )
+        photos = [
+            DownloadResult(
+                success=True, output_path=first_photo, file_size=2,
+                platform="instagram", media_kind="photo", source_order=1,
+            ),
+            DownloadResult(
+                success=True, output_path=last_photo, file_size=2,
+                platform="instagram", media_kind="photo", source_order=3,
+            ),
+        ]
+        captured_cmds = []
+
+        async def fake_video_download(cmd, output_dir, platform, cb=None):
+            captured_cmds.append(cmd)
+            video = output_dir / "2-mixed [two].mp4"
+            video.write_bytes(b"video")
+            return DownloadResult(success=True, output_path=video, platform=platform)
+
+        dl._gallery_dl_available = True
+        monkeypatch.setattr(dl, "_inspect_instagram_media", AsyncMock(return_value=manifest))
+        monkeypatch.setattr(dl, "_download_instagram_photos", AsyncMock(return_value=photos))
+        monkeypatch.setattr(dl, "_run_download", fake_video_download)
+
+        results = await dl.download_many(
+            "https://www.instagram.com/p/ABC123/", tmp_path, MediaFormat.VIDEO
+        )
+
+        assert len(captured_cmds) == 1
+        assert "--playlist-items" in captured_cmds[0]
+        assert captured_cmds[0][captured_cmds[0].index("--playlist-items") + 1] == "2"
+        assert [(r.media_kind, r.source_order) for r in results] == [
+            ("photo", 1),
+            ("video", 2),
+            ("photo", 3),
+        ]
+
+    async def test_instagram_video_falls_back_to_gallery_dl_when_ytdlp_fails(
+        self, dl, tmp_path, monkeypatch
+    ):
+        fallback_video = tmp_path / "videos" / "reel1.mp4"
+        fallback_video.parent.mkdir()
+        fallback_video.write_bytes(b"mp4bytes")
+        manifest = ytdlp_module.InstagramMediaManifest(
+            title="shared reel",
+            photos=(),
+            videos=(ytdlp_module.InstagramMediaItem(1, "reel1", "mp4", "video"),),
+        )
+        fallback_result = DownloadResult(
+            success=True,
+            output_path=fallback_video,
+            file_size=8,
+            title="shared reel",
+            platform="instagram",
+            media_kind="video",
+            source_order=1,
+        )
+        dl._gallery_dl_available = True
+        monkeypatch.setattr(dl, "_inspect_instagram_media", AsyncMock(return_value=manifest))
+        monkeypatch.setattr(
+            dl,
+            "_run_download",
+            AsyncMock(return_value=DownloadResult(success=False, error="ERROR: Unsupported URL")),
+        )
+        download_videos = AsyncMock(return_value=[fallback_result])
+        monkeypatch.setattr(dl, "_download_instagram_videos", download_videos)
+
+        results = await dl.download_many(
+            "https://www.instagram.com/share/reel/ABC123/", tmp_path, MediaFormat.AUTO
+        )
+
+        download_videos.assert_awaited_once()
+        assert [(r.media_kind, r.output_path, r.source_order) for r in results] == [
+            ("video", fallback_video, 1),
+        ]
+
+    async def test_instagram_video_fallback_skipped_for_audio_mode(
+        self, dl, tmp_path, monkeypatch
+    ):
+        manifest = ytdlp_module.InstagramMediaManifest(
+            title="reel",
+            photos=(),
+            videos=(ytdlp_module.InstagramMediaItem(1, "reel1", "mp4", "video"),),
+        )
+        dl._gallery_dl_available = True
+        monkeypatch.setattr(dl, "_inspect_instagram_media", AsyncMock(return_value=manifest))
+        monkeypatch.setattr(
+            dl,
+            "_run_download",
+            AsyncMock(return_value=DownloadResult(success=False, error="ERROR: Video unavailable")),
+        )
+        download_videos = AsyncMock(return_value=[])
+        monkeypatch.setattr(dl, "_download_instagram_videos", download_videos)
+
+        results = await dl.download_many(
+            "https://www.instagram.com/reel/ABC123/", tmp_path, MediaFormat.AUDIO
+        )
+
+        download_videos.assert_not_awaited()
+        assert results[0].success is False
+
+    async def test_instagram_gallery_dl_retries_via_proxy_on_connectivity_error(
+        self, dl, tmp_path, monkeypatch
+    ):
+        dl._gallery_dl_available = True
+        dl.settings.proxy_url = "socks5h://127.0.0.1:9999"
+        calls = []
+        payload = json.dumps([
+            [2, {"description": "proxied"}],
+            [3, "https://scontent.cdninstagram.com/one.jpg", {
+                "num": 1, "filename": "one", "extension": "jpg", "video_url": None,
+            }],
+        ])
+
+        async def fake_run_gallery(cmd):
+            calls.append(cmd)
+            if len(calls) == 1:
+                return False, "", "Connection reset by peer"
+            return True, payload, ""
+
+        monkeypatch.setattr(dl, "_run_gallery_dl", fake_run_gallery)
+
+        manifest = await dl._inspect_instagram_media("https://www.instagram.com/p/ABC123/")
+
+        assert len(calls) == 2
+        assert "--proxy" not in calls[0]
+        assert "--proxy" in calls[1] and dl.settings.proxy_url in calls[1]
+        assert manifest is not None and len(manifest.photos) == 1
+
+    async def test_instagram_profile_url_skips_gallery_dl_inspection(
+        self, dl, tmp_path, monkeypatch
+    ):
+        dl._gallery_dl_available = True
+        inspect_mock = AsyncMock(return_value=None)
+        monkeypatch.setattr(dl, "_inspect_instagram_media", inspect_mock)
+        monkeypatch.setattr(
+            dl,
+            "_run_download",
+            AsyncMock(return_value=DownloadResult(success=False, error="ERROR: Unsupported URL")),
+        )
+
+        await dl.download_many("https://www.instagram.com/natgeo/", tmp_path, MediaFormat.VIDEO)
+
+        inspect_mock.assert_not_awaited()
+
+    async def test_download_instagram_photos_command_and_collection(
+        self, dl, tmp_path, monkeypatch
+    ):
+        manifest = ytdlp_module.InstagramMediaManifest(
+            title="sunset",
+            photos=(
+                ytdlp_module.InstagramMediaItem(1, "img1", "jpg", "photo"),
+                ytdlp_module.InstagramMediaItem(3, "img3", "webp", "photo"),
+            ),
+            videos=(),
+        )
+        captured = {}
+
+        async def fake_run_gallery(cmd):
+            captured["cmd"] = cmd
+            photo_dir = tmp_path / "photos"
+            (photo_dir / "img1.jpg").write_bytes(b"jpg-bytes")
+            (photo_dir / "img3.webp").write_bytes(b"webp-bytes")
+            return True, "", ""
+
+        monkeypatch.setattr(dl, "_run_gallery_dl", fake_run_gallery)
+
+        results = await dl._download_instagram_photos(
+            "https://www.instagram.com/p/ABC123/", tmp_path, manifest
+        )
+
+        cmd = captured["cmd"]
+        assert "extractor.instagram.videos=false" in cmd
+        assert "extractor.instagram.previews=false" in cmd
+        assert "extractor.instagram.audio=false" in cmd
+        assert [(r.media_kind, r.platform, r.source_order, r.title) for r in results] == [
+            ("photo", "instagram", 1, "sunset"),
+            ("photo", "instagram", 3, "sunset"),
+        ]
+
+    async def test_download_instagram_videos_command_and_collection(
+        self, dl, tmp_path, monkeypatch
+    ):
+        manifest = ytdlp_module.InstagramMediaManifest(
+            title="clip",
+            photos=(),
+            videos=(
+                ytdlp_module.InstagramMediaItem(2, "vid2", "mp4", "video"),
+            ),
+        )
+        captured = {}
+
+        async def fake_run_gallery(cmd):
+            captured["cmd"] = cmd
+            video_dir = tmp_path / "videos"
+            (video_dir / "vid2.mp4").write_bytes(b"mp4-bytes")
+            return True, "", ""
+
+        monkeypatch.setattr(dl, "_run_gallery_dl", fake_run_gallery)
+
+        results = await dl._download_instagram_videos(
+            "https://www.instagram.com/share/reel/ABC123/", tmp_path, manifest
+        )
+
+        cmd = captured["cmd"]
+        assert "--filter" in cmd and cmd[cmd.index("--filter") + 1] == "video_url"
+        assert "extractor.instagram.videos=merged" in cmd
+        assert "extractor.instagram.previews=false" in cmd
+        assert "extractor.instagram.audio=false" in cmd
+        assert [(r.media_kind, r.platform, r.source_order, r.output_path.name) for r in results] == [
+            ("video", "instagram", 2, "vid2.mp4"),
+        ]
 
 
 class TestFormatsList:

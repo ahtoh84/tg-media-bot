@@ -201,6 +201,69 @@ class TestMultiMediaUpload:
 
         assert handlers.uploader.upload_media.await_args.kwargs["media_kind"] == "photo"
 
+    async def test_uploads_and_caches_mixed_instagram_carousel(self, handlers, tmp_path):
+        handlers.settings.temp_dir = tmp_path
+        handlers.cleanup.temp_base = tmp_path
+
+        task, _ = await handlers.queue.add_task(
+            user_id=7, url="https://www.instagram.com/p/ABC123/"
+        )
+        task.platform = "instagram"
+        photo = tmp_path / "one.jpg"
+        video = tmp_path / "two.mp4"
+        photo.write_bytes(b"photo")
+        video.write_bytes(b"video")
+
+        handlers.downloader.download_many = AsyncMock(
+            return_value=[
+                DownloadResult(
+                    success=True,
+                    output_path=photo,
+                    file_size=5,
+                    title="trip",
+                    platform="instagram",
+                    media_kind="photo",
+                    source_order=1,
+                ),
+                DownloadResult(
+                    success=True,
+                    output_path=video,
+                    file_size=5,
+                    title="trip",
+                    platform="instagram",
+                    media_kind="video",
+                    source_order=2,
+                ),
+            ]
+        )
+        photo_msg = SimpleNamespace(
+            audio=None,
+            video=None,
+            photo=[SimpleNamespace(file_id="ig-photo-1")],
+            document=None,
+        )
+        video_msg = SimpleNamespace(
+            audio=None,
+            video=SimpleNamespace(file_id="ig-video-2", duration=12, width=1080, height=1920),
+            photo=None,
+            document=None,
+        )
+        handlers.uploader.upload_media = AsyncMock(side_effect=[photo_msg, video_msg])
+
+        await handlers._process_download_task(
+            task, chat_id=1, status_msg_id=None, minimal=True
+        )
+
+        assert [
+            call.kwargs["media_kind"]
+            for call in handlers.uploader.upload_media.await_args_list
+        ] == ["photo", "video"]
+        cached = handlers.cache.get(task.url, task.preferred_format.value)
+        assert cached is not None
+        assert cached["kind"] == "batch"
+        assert [item["kind"] for item in cached["items"]] == ["photo", "video"]
+        assert task.status == DownloadStatus.COMPLETED
+
 
 class TestExtractUrls:
     def test_single_url(self, handlers):
