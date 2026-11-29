@@ -30,6 +30,7 @@ class TestFriendlyError:
         ("HTTP redirect to login page", "login required"),
         ("ERROR: [Instagram] x: Instagram sent an empty media response", "cookies_file"),
         ("ERROR: [Instagram] x: There is no video in this post", "gallery-dl"),
+        ("ERROR: [youtube] x: Sign in to confirm you\u2019re not a bot.", "logged-in session"),
     ])
     def test_maps_known_errors(self, raw, needle):
         assert needle.lower() in friendly_error(raw).lower()
@@ -272,6 +273,7 @@ class TestProxyWorthy:
         ("_ssl.c:993: The handshake operation timed out", True),
         ("ERROR: [Foo] x: Unable to download webpage: <urlopen error timed out>", True),
         ("ConnectionResetError: Connection reset by peer", True),
+        ("ERROR: [youtube] x: Sign in to confirm you\u2019re not a bot.", True),
         ("ERROR: Private video", False),
         ("ERROR: Requested format is not available", False),
         ("", False),

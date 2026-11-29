@@ -236,7 +236,8 @@ def friendly_error(raw: str, lang: str = "en") -> str:
     Falls back to a trimmed version of the raw error when nothing matches.
     """
     is_zh = (lang or "").lower().startswith("zh")
-    e = (raw or "").lower()
+    # YouTube returns a curly apostrophe ("you’re") in its anti-bot banner.
+    e = (raw or "").replace("\u2019", "'").lower()
     for needle, hint_en, hint_zh in _ERROR_HINTS:
         if needle in e:
             return hint_zh if is_zh else hint_en
@@ -1567,10 +1568,22 @@ class YtDlpDownloader:
         "nodename nor servname provided",
     )
 
+    # Substrings indicating the host IP was flagged by a site's anti-bot wall
+    # (e.g. YouTube on datacenter IPs). Bare retries on the same IP won't help,
+    # so only the proxy fallback should trigger.
+    _BOT_BLOCK_MARKERS = (
+        "confirm you're not a bot",
+    )
+
     def _is_geo_blocked(self, error: str) -> bool:
         """True if the failure looks like a country/region licensing block."""
         e = (error or "").lower()
         return any(m in e for m in self._GEO_MARKERS)
+
+    def _is_bot_blocked(self, error: str) -> bool:
+        """True if the failure is an anti-bot IP challenge."""
+        e = (error or "").replace("\u2019", "'").lower()
+        return any(m in e for m in self._BOT_BLOCK_MARKERS)
 
     def _is_connectivity_error(self, error: str) -> bool:
         """True if the failure looks like a transient connection/handshake
@@ -1581,8 +1594,12 @@ class YtDlpDownloader:
 
     def _is_proxy_worthy(self, error: str) -> bool:
         """True if a proxied retry is likely to help: an explicit geo-block,
-        or the connection to the site itself being blocked/dropped."""
-        return self._is_geo_blocked(error) or self._is_connectivity_error(error)
+        an anti-bot IP challenge, or the connection itself being blocked/dropped."""
+        return (
+            self._is_geo_blocked(error)
+            or self._is_bot_blocked(error)
+            or self._is_connectivity_error(error)
+        )
 
     @staticmethod
     def _is_format_error(error: str) -> bool:
