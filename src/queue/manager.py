@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional
 
+from ..i18n import status_label, t
 from ..types.download import DownloadStatus, DownloadTask, MediaFormat
 from ..utils.logger import get_logger
 
@@ -75,6 +76,7 @@ class QueueManager:
         url: str,
         preferred_format: MediaFormat = MediaFormat.AUTO,
         max_height: Optional[int] = None,
+        lang: str = "en",
     ) -> tuple[Optional[DownloadTask], str]:
         """
         Add a new download task to the queue.
@@ -89,7 +91,7 @@ class QueueManager:
         active_user_tasks = self.get_user_active_tasks(user_id)
         if len(active_user_tasks) >= self.rate_limit_per_user:
             self._stats.total_queued += 1
-            return None, f"Rate limit reached. Max {self.rate_limit_per_user} concurrent downloads per user."
+            return None, t("queue_rate_limit", lang, limit=self.rate_limit_per_user)
 
         # Check global capacity
         if self._semaphore.locked():
@@ -211,7 +213,7 @@ class QueueManager:
             elif status == DownloadStatus.FAILED:
                 self._stats.total_failed += 1
 
-    def get_status_summary(self, user_id: Optional[int] = None) -> str:
+    def get_status_summary(self, user_id: Optional[int] = None, lang: str = "en") -> str:
         """Get a human-readable status summary."""
         if user_id:
             tasks = self.get_user_tasks(user_id)
@@ -221,21 +223,26 @@ class QueueManager:
             active = self.get_all_active_tasks()
 
         if not tasks:
-            return "No downloads yet."
+            return t("queue_empty", lang)
 
         lines = [
-            f"Total tasks: {len(tasks)}",
-            f"Active: {len(active)}/{self.rate_limit_per_user if user_id else self.max_parallel}",
+            t("queue_total", lang, total=len(tasks)),
+            t(
+                "queue_active",
+                lang,
+                active=len(active),
+                limit=self.rate_limit_per_user if user_id else self.max_parallel,
+            ),
         ]
 
         # Group by status
         by_status: Dict[DownloadStatus, int] = defaultdict(int)
-        for t in tasks:
-            by_status[t.status] += 1
+        for t_item in tasks:
+            by_status[t_item.status] += 1
 
         for status, count in sorted(by_status.items()):
             if count > 0:
-                lines.append(f"  {status.value}: {count}")
+                lines.append(f"  {status_label(status.value, lang)}: {count}")
 
         return "\n".join(lines)
 

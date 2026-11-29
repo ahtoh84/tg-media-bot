@@ -60,7 +60,11 @@ async def auth_middleware(handler, event: Message, data):
         return await handler(event, data)
 
     logger.warning(f"Blocked unauthorized user: {user.id if user else 'unknown'}")
-    await event.answer("⛔ You are not authorized to use this bot.")
+    from ..i18n import t
+    from ..services.language_store import get_language_store
+
+    lang = get_language_store().get(getattr(chat, "id", None) if chat is not None else None)
+    await event.answer(t("unauthorized", lang))
     return
 
 
@@ -82,12 +86,19 @@ def create_router(bot: Bot) -> Dispatcher:
     dp.message.register(cmd_formats, Command("formats"))
     dp.message.register(cmd_minimal, Command("minimal"))
     dp.message.register(cmd_topic, Command("topic"))
+    dp.message.register(cmd_lang, Command("lang"))
 
     # Inline quality-picker button presses
     @dp.callback_query(lambda c: (c.data or "").startswith("q:"))
     async def handle_quality(callback):
         from .handlers import get_handlers
         await get_handlers(bot).on_quality_choice(callback)
+
+    # Inline language-switcher button presses
+    @dp.callback_query(lambda c: (c.data or "").startswith("lang:"))
+    async def handle_language(callback):
+        from .handlers import get_handlers
+        await get_handlers(bot).on_language_choice(callback)
 
     # Handle text messages (URLs)
     @dp.message()
@@ -163,3 +174,10 @@ async def cmd_topic(message, bot: Bot):
     from ..commands import CommandHandlers
     ch = CommandHandlers(bot)
     await ch.cmd_topic(message)
+
+
+async def cmd_lang(message, bot: Bot):
+    """Handle /lang command."""
+    from ..commands import CommandHandlers
+    ch = CommandHandlers(bot)
+    await ch.cmd_lang(message)

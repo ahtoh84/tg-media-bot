@@ -71,6 +71,12 @@ class Settings:
     # responds inside that one topic there. Empty = in-memory only (not saved).
     topic_lock_file: str = ""
 
+    # Optional path to a JSON file persisting per-chat UI language ('en'|'zh')
+    # set via /lang. Empty = in-memory only (not saved).
+    language_file: str = ""
+    # Default UI language for chats that haven't picked one via /lang ('en'|'zh').
+    default_language: str = "en"
+
     def __post_init__(self):
         """Validate and convert settings after initialization."""
         # Bot token is required
@@ -83,6 +89,10 @@ class Settings:
 
         # Normalize log level
         self.log_level = self.log_level.upper()
+
+        # Normalize default language
+        lang = (self.default_language or "en").strip().lower()
+        self.default_language = "zh" if lang in ("zh", "zh-cn", "zh_cn", "zh-hans", "cn", "chinese") else "en"
 
     @property
     def upload_limit_mb(self) -> int:
@@ -135,4 +145,6 @@ def _load_settings() -> Settings:
         minimal_mode_file=os.getenv("MINIMAL_MODE_FILE", ""),
         proxy_url=os.getenv("PROXY_URL") or None,
         topic_lock_file=os.getenv("TOPIC_LOCK_FILE", ""),
+        language_file=os.getenv("LANGUAGE_FILE", ""),
+        default_language=os.getenv("DEFAULT_LANGUAGE", "en"),
     )

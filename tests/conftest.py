@@ -46,6 +46,15 @@ def _reset_media_cache_singleton():
     media_cache._media_cache = None
 
 
+@pytest.fixture(autouse=True)
+def _reset_language_store_singleton():
+    """Clear the shared LanguageStore between tests for isolation."""
+    from src.services import language_store
+    language_store._language_store = None
+    yield
+    language_store._language_store = None
+
+
 @pytest.fixture
 def reload_settings():
     """Return a callable that reloads Settings from the current environment."""

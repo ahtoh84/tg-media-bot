@@ -1,7 +1,8 @@
 """Inline quality-picker choices and their mapping to download parameters."""
 
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
+from ..i18n import quality_choice_label
 from ..types.download import MediaFormat
 
 # (button label, callback value). Order = display order.
@@ -14,6 +15,11 @@ QUALITY_CHOICES = [
 ]
 
 _VALID = {value for _, value in QUALITY_CHOICES}
+
+
+def get_quality_choices(lang: str = "en") -> List[Tuple[str, str]]:
+    """Return localized (button label, callback value) pairs."""
+    return [(quality_choice_label(value, lang), value) for _, value in QUALITY_CHOICES]
 
 
 def is_valid_choice(value: str) -> bool:

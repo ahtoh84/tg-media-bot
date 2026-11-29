@@ -12,8 +12,10 @@ from aiogram.exceptions import TelegramAPIError
 from ..config import get_settings
 from ..downloaders import YtDlpDownloader
 from ..downloaders.ytdlp import friendly_error, render_progress_bar
+from ..i18n import format_label, normalize_language, t
 from ..queue import get_queue_manager
 from ..services.cleanup import get_cleanup_service
+from ..services.language_store import get_language_store
 from ..services.media_cache import get_media_cache, video_dimensions_are_known
 from ..services.minimal_store import get_minimal_store
 from ..services.uploader import UploaderService, cache_entry_from_message
@@ -46,6 +48,7 @@ class BotHandlers:
         self.cleanup = get_cleanup_service()
         self.cache = get_media_cache()
         self.minimal_store = get_minimal_store()
+        self.language_store = get_language_store()
         self.downloader = YtDlpDownloader()
         self.uploader = UploaderService(bot)
         self._user_states: dict[int, DownloadState] = {}
@@ -70,6 +73,8 @@ class BotHandlers:
         """Handle an inline quality-picker button press."""
         from .quality import is_valid_choice, quality_params
 
+        picker_msg = callback.message
+        lang = self.language_store.get(picker_msg.chat.id)
         data = callback.data or ""
         parts = data.split(":")  # q:<token>:<choice>
         token = parts[1] if len(parts) > 1 else ""
@@ -77,17 +82,16 @@ class BotHandlers:
         url = self._pending.pop(token, None)
 
         if not url or not is_valid_choice(choice):
-            await callback.answer("This picker has expired — send the link again.", show_alert=True)
+            await callback.answer(t("picker_expired", lang), show_alert=True)
             return
 
         await callback.answer()
         preferred_format, max_height = quality_params(choice)
-        label = f"{max_height}p" if max_height else preferred_format.value
+        label = f"{max_height}p" if max_height else format_label(preferred_format.value, lang)
         try:
-            await callback.message.edit_text(f"✅ Selected: {label}")
+            await picker_msg.edit_text(t("quality_selected", lang, label=label))
         except TelegramAPIError:
             pass
-        picker_msg = callback.message
         thread_id = picker_msg.message_thread_id if picker_msg.is_topic_message else None
         await self.enqueue_download(
             chat_id=picker_msg.chat.id,
@@ -97,6 +101,27 @@ class BotHandlers:
             max_height=max_height,
             message_thread_id=thread_id,
         )
+
+    async def on_language_choice(self, callback) -> None:
+        """Handle an inline /lang switcher button press (``lang:en`` / ``lang:zh``)."""
+        from ..commands.handlers import sync_chat_commands
+
+        msg = callback.message
+        chat_id = msg.chat.id
+        data = callback.data or ""
+        parts = data.split(":", 1)
+        chosen = normalize_language(parts[1] if len(parts) > 1 else "")
+        if not chosen:
+            await callback.answer()
+            return
+
+        self.language_store.set(chat_id, chosen)
+        await sync_chat_commands(self.bot, chat_id, chosen)
+        await callback.answer()
+        try:
+            await msg.edit_text(t("lang_switched", chosen), parse_mode="HTML")
+        except TelegramAPIError:
+            pass
 
     def get_user_state(self, user_id: int) -> DownloadState:
         """Get or create user state."""
@@ -140,11 +165,12 @@ class BotHandlers:
         ``message_thread_id`` keeps every reply in the forum topic the
         request came from — without it Telegram posts to "General".
         """
+        lang = self.language_store.get(chat_id)
         logger.info("Download request received", user_id=user_id, url=url[:80])
 
         if not self.downloader.validate_url(url):
             await self.bot.send_message(
-                chat_id, "❌ Invalid URL. Please provide a valid media URL.",
+                chat_id, t("invalid_media_url", lang),
                 message_thread_id=message_thread_id,
             )
             return
@@ -156,6 +182,7 @@ class BotHandlers:
             url=url,
             preferred_format=preferred_format,
             max_height=max_height,
+            lang=lang,
         )
         if not task:
             await self.bot.send_message(chat_id, f"❌ {error}", message_thread_id=message_thread_id)
@@ -166,13 +193,16 @@ class BotHandlers:
         minimal = self.minimal_store.contains(chat_id)
         status_msg_id: Optional[int] = None
         if not minimal:
-            quality = f"{max_height}p" if max_height else preferred_format.value
+            quality = f"{max_height}p" if max_height else format_label(preferred_format.value, lang)
             status_msg = await self.bot.send_message(
                 chat_id,
-                f"⏳ Queued download...\n"
-                f"Platform: {platform}\n"
-                f"Task ID: `{task.task_id}`\n"
-                f"Quality: {quality}",
+                t(
+                    "queued_download",
+                    lang,
+                    platform=platform,
+                    task_id=task.task_id,
+                    quality=quality,
+                ),
                 parse_mode="Markdown",
                 message_thread_id=message_thread_id,
             )
@@ -216,6 +246,7 @@ class BotHandlers:
         """
         user_id = task.user_id
         user_state = self.get_user_state(user_id)
+        lang = self.language_store.get(chat_id)
 
         # Create temp directory
         temp_dir = self.settings.temp_dir / task.task_id
@@ -241,7 +272,7 @@ class BotHandlers:
                         if status_msg_id is not None:
                             await self._update_status_message(
                                 chat_id, status_msg_id,
-                                f"✅ Sent (from cache).\nTask: `{task.task_id}`"
+                                t("sent_from_cache", lang, task_id=task.task_id)
                             )
                         self.queue.update_task_status(task.task_id, DownloadStatus.COMPLETED)
                         logger.info("Served from cache", task_id=task.task_id, url=task.url[:80])
@@ -255,7 +286,7 @@ class BotHandlers:
             if self.queue.slots_busy() and status_msg_id is not None:
                 await self._update_status_message(
                     chat_id, status_msg_id,
-                    f"⏳ Waiting for a free download slot...\nTask: `{task.task_id}`"
+                    t("waiting_slot", lang, task_id=task.task_id)
                 )
             await self.queue.acquire_slot()
             slot_acquired = True
@@ -269,7 +300,7 @@ class BotHandlers:
             if status_msg_id is not None:
                 await self._update_status_message(
                     chat_id, status_msg_id,
-                    f"📥 Downloading...\nTask: `{task.task_id}`"
+                    t("downloading", lang, task_id=task.task_id)
                 )
 
             # Live progress (edits the same status message, throttled in the
@@ -281,17 +312,22 @@ class BotHandlers:
                 if info.get("stage") == "process":
                     await self._update_status_message(
                         chat_id, status_msg_id,
-                        f"🔄 Processing (merging/encoding)…\nTask: `{task.task_id}`"
+                        t("processing", lang, task_id=task.task_id)
                     )
                     return
                 bar = render_progress_bar(info["percent"])
                 meta = " · ".join(
-                    p for p in (info["speed"], f"ETA {info['eta']}" if info["eta"] else "") if p
+                    p for p in (
+                        info["speed"],
+                        t("eta_prefix", lang, eta=info["eta"]) if info["eta"] else "",
+                    ) if p
                 )
-                text = f"📥 Downloading...\n`{bar}` {info['percent_str']}".rstrip()
+                text = t(
+                    "downloading_bar", lang, bar=bar, percent_str=info["percent_str"]
+                ).rstrip()
                 if meta:
                     text += f"\n{meta}"
-                text += f"\nTask: `{task.task_id}`"
+                text += t("task_footer", lang, task_id=task.task_id)
                 await self._update_status_message(chat_id, status_msg_id, text)
 
             # Download. A single URL can produce several media files (notably
@@ -307,10 +343,10 @@ class BotHandlers:
             successful_results = [result for result in results if result.success]
             if not successful_results:
                 result = results[0] if results else None
-                error = result.error if result else "No media files were downloaded"
+                error = result.error if result else t("no_media_downloaded", lang)
                 await self._notify_error(
                     chat_id, status_msg_id,
-                    f"❌ Download failed\n\n{friendly_error(error)}",
+                    t("download_failed", lang, reason=friendly_error(error, lang=lang)),
                     message_thread_id,
                 )
                 self.queue.update_task_status(
@@ -337,7 +373,7 @@ class BotHandlers:
                 hb = (
                     asyncio.create_task(
                         self._upload_heartbeat(
-                            chat_id, status_msg_id, task.task_id, result.file_size
+                            chat_id, status_msg_id, task.task_id, result.file_size, lang=lang
                         )
                     )
                     if status_msg_id is not None
@@ -376,12 +412,19 @@ class BotHandlers:
             total_size = sum(result.file_size for result in successful_results)
             if not upload_failures:
                 if status_msg_id is not None:
-                    suffix = f"{len(successful_results)} media files" if len(successful_results) > 1 else first_result.output_path.name
+                    suffix = (
+                        t("done_media_files", lang, count=len(successful_results))
+                        if len(successful_results) > 1
+                        else first_result.output_path.name
+                    )
                     await self._update_status_message(
                         chat_id, status_msg_id,
-                        f"✅ Done!\n"
-                        f"{suffix}\n"
-                        f"Size: {total_size / (1024*1024):.1f}MB"
+                        t(
+                            "done_summary",
+                            lang,
+                            suffix=suffix,
+                            size_mb=total_size / (1024 * 1024),
+                        )
                     )
                 self.queue.update_task_status(
                     task.task_id,
@@ -390,7 +433,7 @@ class BotHandlers:
                     total_size,
                 )
                 # Cache one entry for a normal download and a batch entry for
-                # an X post so repeat requests resend every uploaded file.
+                # multi-media posts so repeat requests resend every uploaded file.
                 if uploaded_entries:
                     cache_entry = (
                         uploaded_entries[0]
@@ -406,17 +449,19 @@ class BotHandlers:
             else:
                 size_mb = total_size / (1024 * 1024)
                 limit_mb = self.settings.upload_limit_mb
-                error_msg = (
-                    f"❌ Uploaded {len(successful_results) - len(upload_failures)} "
-                    f"of {len(successful_results)} files.\n"
-                    f"Size: {size_mb:.1f}MB\n\n"
+                error_msg = t(
+                    "upload_partial_fail",
+                    lang,
+                    uploaded=len(successful_results) - len(upload_failures),
+                    total=len(successful_results),
+                    size_mb=size_mb,
                 )
                 if size_mb > limit_mb:
-                    error_msg += f"This exceeds the {limit_mb}MB upload limit.\n"
+                    error_msg += t("upload_exceeds_limit", lang, limit_mb=limit_mb)
                     if limit_mb == 50:
-                        error_msg += "Run the bundled Local Bot API Server to raise it to 2GB."
+                        error_msg += t("upload_local_api_hint", lang)
                 else:
-                    error_msg += "Telegram rejected the file."
+                    error_msg += t("upload_rejected", lang)
                 await self._notify_error(chat_id, status_msg_id, error_msg, message_thread_id)
                 self.queue.update_task_status(
                     task.task_id,
@@ -429,7 +474,7 @@ class BotHandlers:
             # re-raise so the cancellation isn't swallowed.
             self.queue.update_task_status(task.task_id, DownloadStatus.CANCELLED)
             await self._notify_error(
-                chat_id, status_msg_id, f"🚫 Cancelled.\nTask: `{task.task_id}`",
+                chat_id, status_msg_id, t("cancelled", lang, task_id=task.task_id),
                 message_thread_id,
             )
             raise
@@ -442,7 +487,8 @@ class BotHandlers:
                 error_message=str(e),
             )
             await self._notify_error(
-                chat_id, status_msg_id, f"❌ Error: {str(e)[:500]}", message_thread_id
+                chat_id, status_msg_id, t("generic_error", lang, error=str(e)[:500]),
+                message_thread_id,
             )
 
         finally:
@@ -452,7 +498,9 @@ class BotHandlers:
             success, count = self.cleanup.cleanup_task_dir(temp_dir)
             logger.cleanup_completed(task.task_id, success, count)
 
-    async def _upload_heartbeat(self, chat_id, status_msg_id, task_id, size_bytes):
+    async def _upload_heartbeat(
+        self, chat_id, status_msg_id, task_id, size_bytes, lang: str = "en"
+    ):
         """Edit the status message with elapsed time + size while uploading.
 
         The Bot API gives no upload-progress callback, so this is a liveness
@@ -465,7 +513,13 @@ class BotHandlers:
             suffix = f" {elapsed}s" if elapsed else ""
             await self._update_status_message(
                 chat_id, status_msg_id,
-                f"📤 Uploading…{suffix} · {size_mb:.0f} MB\nTask: `{task_id}`"
+                t(
+                    "uploading_heartbeat",
+                    lang,
+                    suffix=suffix,
+                    size_mb=size_mb,
+                    task_id=task_id,
+                )
             )
             await asyncio.sleep(_UPLOAD_HEARTBEAT_INTERVAL)
 
@@ -537,20 +591,19 @@ class BotHandlers:
         if message.chat.type != "private" and not await self._is_addressed(message):
             return
 
-        await message.answer(
-            "👋 Send me a URL to download media.\n"
-            "Use /help for available commands."
-        )
+        lang = self.language_store.get(message.chat.id)
+        await message.answer(t("nudge_send_url", lang))
 
     async def handle_format_command(self, message: types.Message):
         """Handle /formats command to show available formats."""
+        lang = self.language_store.get(message.chat.id)
         urls = self.extract_urls(message.text)
         if not urls:
-            await message.answer("Please provide a URL with /formats.\nExample: /formats https://youtube.com/watch?v=...")
+            await message.answer(t("formats_cmd_usage", lang))
             return
 
         url = urls[0]
-        status_msg = await message.answer("🔍 Fetching available formats...")
+        status_msg = await message.answer(t("fetching_formats", lang))
 
         formats = await self.downloader.get_formats(url)
 
@@ -558,7 +611,7 @@ class BotHandlers:
             await self.bot.edit_message_text(
                 chat_id=message.chat.id,
                 message_id=status_msg.message_id,
-                text="❌ Could not fetch formats. The video may not be available.",
+                text=t("formats_fetch_failed", lang),
             )
             return
 

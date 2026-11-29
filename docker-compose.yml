@@ -52,6 +52,8 @@ services:
       MINIMAL_MODE_FILE: /data/minimal_mode.json
       # Per-chat forum-topic locks (/topic lock|unlock) persist here
       TOPIC_LOCK_FILE: /data/topic_locks.json
+      # Per-chat UI language (/lang en|zh) persists here
+      LANGUAGE_FILE: /data/languages.json
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

@@ -19,12 +19,14 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BotCommand
+from aiogram.types import BotCommandScopeChat
 
 from src.config import get_settings
+from src.i18n import get_bot_commands
 from src.utils.logger import setup_logging, get_logger
 from src.queue import get_queue_manager
 from src.services.cleanup import get_cleanup_service
+from src.services.language_store import get_language_store
 from src.bot.router import create_router
 
 
@@ -95,20 +97,20 @@ async def main():
 
     # Register commands so they show up in Telegram's autocomplete menu
     try:
-        await bot.set_my_commands([
-            BotCommand(command="start", description="Start the bot"),
-            BotCommand(command="help", description="Show help and supported platforms"),
-            BotCommand(command="audio", description="Audio-only mode (MP3)"),
-            BotCommand(command="video", description="Video mode (default)"),
-            BotCommand(command="formats", description="Pick download quality for a URL"),
-            BotCommand(command="status", description="Show your active downloads"),
-            BotCommand(command="cancel", description="Cancel a download by task ID"),
-            BotCommand(command="minimal", description="Toggle minimal UI: on|off"),
-            BotCommand(command="topic", description="Restrict bot to one forum topic: lock|unlock|status"),
-        ])
-        logger.info("Bot commands registered")
+        await bot.set_my_commands(get_bot_commands(settings.default_language))
+        logger.info("Bot commands registered", default_language=settings.default_language)
     except Exception as e:
         logger.error(f"Could not register bot commands: {e}")
+
+    # Restore per-chat localized command menus saved before restart
+    for chat_id, chat_lang in get_language_store().all_chats().items():
+        try:
+            await bot.set_my_commands(
+                get_bot_commands(chat_lang),
+                scope=BotCommandScopeChat(chat_id=chat_id),
+            )
+        except Exception as e:
+            logger.debug(f"Could not restore command menu for chat {chat_id}: {e}")
 
     # Setup shutdown handlers
     loop = asyncio.get_event_loop()

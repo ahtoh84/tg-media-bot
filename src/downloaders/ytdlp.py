@@ -130,43 +130,126 @@ def render_progress_bar(percent: Optional[float], width: int = 10) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-# Substring (lowercased) → friendly, actionable hint. First match wins.
+# Substring (lowercased) → (English hint, Chinese hint). First match wins.
 _ERROR_HINTS = (
-    ("sign in to confirm your age", "🔞 Age-restricted — set a COOKIES_FILE from a logged-in account."),
-    ("confirm you're not a bot", "🤖 This site wants a logged-in session — set a COOKIES_FILE."),
-    ("private video", "🔒 This video is private."),
-    ("members-only", "🔒 Members-only content — needs a subscribed account's cookies."),
-    ("login required", "🔑 Login required — set a COOKIES_FILE from a logged-in account."),
-    ("you need to log in", "🔑 Login required — set a COOKIES_FILE from a logged-in account."),
-    ("redirect to login", "🔑 Login required — set a COOKIES_FILE from a logged-in account."),
-    ("redirect to challenge", "🤖 This site wants a logged-in session — set a COOKIES_FILE."),
-    ("exceeded the rate-limit", "🔑 Rate-limited for anonymous access — set a COOKIES_FILE from a logged-in account."),
-    ("empty media response", "🔑 Instagram returned no media — this post may require a COOKIES_FILE from a logged-in account."),
-    ("there is no video in this post", "🖼️ This post contains no video — install gallery-dl (and set COOKIES_FILE if needed) for image posts."),
-    ("only available for registered", "🔑 Registered users only — set a COOKIES_FILE."),
-    ("requested format is not available", "🎚️ That quality isn't available — try another via /formats."),
-    ("video unavailable", "🚫 The video is unavailable (removed or not public)."),
-    ("unsupported url", "🤔 That link isn't a supported media URL."),
-    ("unable to extract", "🤔 Couldn't read that page — the link may be wrong or unsupported."),
-    ("http error 404", "🚫 Not found (404) — the link may be dead."),
-    ("http error 403", "⛔ Access denied (403) — may need cookies or a different region."),
-    ("unable to download webpage", "🌐 Network hiccup reaching the site — try again."),
+    (
+        "sign in to confirm your age",
+        "🔞 Age-restricted — set a COOKIES_FILE from a logged-in account.",
+        "🔞 内容受年龄限制 — 请配置已登录账号的 COOKIES_FILE。",
+    ),
+    (
+        "confirm you're not a bot",
+        "🤖 This site wants a logged-in session — set a COOKIES_FILE.",
+        "🤖 站点要求人机验证/登录态 — 请配置已登录账号的 COOKIES_FILE。",
+    ),
+    (
+        "private video",
+        "🔒 This video is private.",
+        "🔒 该视频为私密内容，无法访问。",
+    ),
+    (
+        "members-only",
+        "🔒 Members-only content — needs a subscribed account's cookies.",
+        "🔒 仅限会员内容 — 需要已订阅账号的 cookies。",
+    ),
+    (
+        "login required",
+        "🔑 Login required — set a COOKIES_FILE from a logged-in account.",
+        "🔑 需要登录 — 请配置已登录账号的 COOKIES_FILE。",
+    ),
+    (
+        "you need to log in",
+        "🔑 Login required — set a COOKIES_FILE from a logged-in account.",
+        "🔑 需要登录 — 请配置已登录账号的 COOKIES_FILE。",
+    ),
+    (
+        "redirect to login",
+        "🔑 Login required — set a COOKIES_FILE from a logged-in account.",
+        "🔑 需要登录 — 请配置已登录账号的 COOKIES_FILE。",
+    ),
+    (
+        "redirect to challenge",
+        "🤖 This site wants a logged-in session — set a COOKIES_FILE.",
+        "🤖 站点触发安全验证 — 请配置已登录账号的 COOKIES_FILE。",
+    ),
+    (
+        "exceeded the rate-limit",
+        "🔑 Rate-limited for anonymous access — set a COOKIES_FILE from a logged-in account.",
+        "🔑 匿名访问已触发限流 — 请配置已登录账号的 COOKIES_FILE。",
+    ),
+    (
+        "empty media response",
+        "🔑 Instagram returned no media — this post may require a COOKIES_FILE from a logged-in account.",
+        "🔑 Instagram 未返回媒体数据 — 该帖子可能需要配置已登录账号的 COOKIES_FILE。",
+    ),
+    (
+        "there is no video in this post",
+        "🖼️ This post contains no video — install gallery-dl (and set COOKIES_FILE if needed) for image posts.",
+        "🖼️ 该帖子不含视频 — 下载图片帖需确保已安装 gallery-dl（必要时配置 COOKIES_FILE）。",
+    ),
+    (
+        "only available for registered",
+        "🔑 Registered users only — set a COOKIES_FILE.",
+        "🔑 仅限注册用户查看 — 请配置 COOKIES_FILE。",
+    ),
+    (
+        "requested format is not available",
+        "🎚️ That quality isn't available — try another via /formats.",
+        "🎚️ 请求的画质不可用 — 请使用 /formats 选择其他画质。",
+    ),
+    (
+        "video unavailable",
+        "🚫 The video is unavailable (removed or not public).",
+        "🚫 视频不可用（可能已删除或未公开）。",
+    ),
+    (
+        "unsupported url",
+        "🤔 That link isn't a supported media URL.",
+        "🤔 暂不支持该链接。",
+    ),
+    (
+        "unable to extract",
+        "🤔 Couldn't read that page — the link may be wrong or unsupported.",
+        "🤔 无法解析该页面 — 链接可能无效或暂不支持。",
+    ),
+    (
+        "http error 404",
+        "🚫 Not found (404) — the link may be dead.",
+        "🚫 未找到资源（404）— 链接可能已失效。",
+    ),
+    (
+        "http error 403",
+        "⛔ Access denied (403) — may need cookies or a different region.",
+        "⛔ 访问被拒绝（403）— 可能需要配置 cookies 或切换代理地区。",
+    ),
+    (
+        "unable to download webpage",
+        "🌐 Network hiccup reaching the site — try again.",
+        "🌐 访问目标站点时网络异常 — 请稍后重试。",
+    ),
 )
 
 
-def friendly_error(raw: str) -> str:
+def friendly_error(raw: str, lang: str = "en") -> str:
     """Map a raw yt-dlp error to a short, actionable hint.
 
     Falls back to a trimmed version of the raw error when nothing matches.
     """
+    is_zh = (lang or "").lower().startswith("zh")
     e = (raw or "").lower()
-    for needle, hint in _ERROR_HINTS:
+    for needle, hint_en, hint_zh in _ERROR_HINTS:
         if needle in e:
-            return hint
+            return hint_zh if is_zh else hint_en
     if "geo" in e or "in your country" in e or "in your region" in e:
-        return "🌍 Region-restricted — set a PROXY_URL to retry through another region."
+        return (
+            "🌍 内容受地区限制 — 请配置 PROXY_URL 通过其他地区重试。"
+            if is_zh
+            else "🌍 Region-restricted — set a PROXY_URL to retry through another region."
+        )
     cleaned = (raw or "").replace("ERROR:", "").strip()
-    return cleaned[:300] if cleaned else "Download failed."
+    if cleaned:
+        return cleaned[:300]
+    return "下载失败。" if is_zh else "Download failed."
 
 
 @dataclass
